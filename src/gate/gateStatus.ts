@@ -5,6 +5,7 @@
  * It never evaluates claims, triggers retries, or emits evidence.
  */
 import { readFileSync } from 'node:fs'
+import { detectDshCompat, type DshMajor, type RequestEventName } from '../compat/dshCompat.js'
 import {
   DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS_STEPS,
   DEFAULT_MAX_RETRIES,
@@ -33,6 +34,12 @@ export interface GateStatus {
     readonly exists: boolean
     readonly entries: readonly string[]
     readonly error?: string
+  }
+  readonly host: {
+    readonly dshVersion?: string
+    readonly dshMajor: DshMajor
+    readonly requestEvent: RequestEventName
+    readonly emitAggregates: boolean
   }
 }
 
@@ -74,7 +81,8 @@ function readTail(path: string, count: number): { entries: string[]; error?: str
 export function buildGateStatus(input: GateStatusInput = {}): GateStatus {
   const env = input.env ?? process.env
   const path = resolveAbortLogPath(env)
-  const tail = path ? readTail(path, 5) : { entries: [] as string[] }
+  const tail = path ? readTail(path, 5) : { entries: [] as string[], error: undefined }
+  const compat = detectDshCompat()
 
   return {
     effective: {
@@ -92,6 +100,12 @@ export function buildGateStatus(input: GateStatusInput = {}): GateStatus {
       exists: tail.error === undefined,
       entries: tail.entries,
       ...(tail.error ? { error: tail.error } : {}),
+    },
+    host: {
+      ...(compat.version ? { dshVersion: compat.version } : {}),
+      dshMajor: compat.major,
+      requestEvent: compat.requestEvent,
+      emitAggregates: compat.emitAggregates,
     },
   }
 }
@@ -113,6 +127,7 @@ export function formatGateStatus(status: GateStatus): string {
     `- active verifiers: ${e.activeVerifiers.join(', ')}`,
     `- profile: ${e.profile}`,
     `- otel endpoint: ${e.otelEndpoint}`,
+    `- host DSH: ${status.host.dshVersion ?? 'unknown'} (major ${status.host.dshMajor}, request-event ${status.host.requestEvent}, emit-aggregates ${status.host.emitAggregates})`,
     '',
     '**Abort log**',
     `- path: ${status.abortLog.path} (${status.abortLog.source})`,

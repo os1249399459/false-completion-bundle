@@ -56,3 +56,40 @@ jobs:
       # Deliberately ubuntu-only. The suite spawns a filesystem MCP server over
       # stdio and relies on POSIX path behaviour; a Windows matrix entry would
       # need separate work, not a config flag, so it is not claimed here.
+
+  compat-matrix:
+    # One job per supported DSH host line: each copies the source, pins that
+    # host's devDependencies, then installs the packed tarball into an isolated
+    # profile and runs scripts/compat-host-check.mjs against it. Wired into CI
+    # so a host API change (events, tool registry, session access) cannot land
+    # silently on a green unit suite.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ['0.2.1-rc.5', '0.2.2-rc.5', '0.3.0-rc.5']
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm run build:bundle
+
+      # Pack without re-running prepack: build/typecheck/test already run in the
+      # test job, and the matrix script rebuilds and retests per host line.
+      - run: pnpm --config.ignore-scripts=true pack --pack-destination dist-pack
+
+      - name: Host compatibility matrix (${{ matrix.host }})
+        run: |
+          TARBALL=$(ls dist-pack/false-completion-bundle-*.tgz | tail -1)
+          node scripts/compat-matrix.mjs "$TARBALL" "${{ matrix.host }}"

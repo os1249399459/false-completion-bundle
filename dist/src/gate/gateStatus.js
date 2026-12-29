@@ -5,6 +5,7 @@
  * It never evaluates claims, triggers retries, or emits evidence.
  */
 import { readFileSync } from 'node:fs';
+import { detectDshCompat } from '../compat/dshCompat.js';
 import { DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS_STEPS, DEFAULT_MAX_RETRIES, DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_MAX_TOOL_CALLS_PER_TURN, } from './completionGate.js';
 /** Re-exported from the gate so the reported limits cannot drift from the
  *  enforced ones (same constants the constructor falls back to). */
@@ -43,7 +44,8 @@ function readTail(path, count) {
 export function buildGateStatus(input = {}) {
     const env = input.env ?? process.env;
     const path = resolveAbortLogPath(env);
-    const tail = path ? readTail(path, 5) : { entries: [] };
+    const tail = path ? readTail(path, 5) : { entries: [], error: undefined };
+    const compat = detectDshCompat();
     return {
         effective: {
             maxRetries: Number(env['FALSE_COMPLETION_MAX_RETRIES'] ?? DEFAULT_MAX_RETRIES),
@@ -60,6 +62,12 @@ export function buildGateStatus(input = {}) {
             exists: tail.error === undefined,
             entries: tail.entries,
             ...(tail.error ? { error: tail.error } : {}),
+        },
+        host: {
+            ...(compat.version ? { dshVersion: compat.version } : {}),
+            dshMajor: compat.major,
+            requestEvent: compat.requestEvent,
+            emitAggregates: compat.emitAggregates,
         },
     };
 }
@@ -80,6 +88,7 @@ export function formatGateStatus(status) {
         `- active verifiers: ${e.activeVerifiers.join(', ')}`,
         `- profile: ${e.profile}`,
         `- otel endpoint: ${e.otelEndpoint}`,
+        `- host DSH: ${status.host.dshVersion ?? 'unknown'} (major ${status.host.dshMajor}, request-event ${status.host.requestEvent}, emit-aggregates ${status.host.emitAggregates})`,
         '',
         '**Abort log**',
         `- path: ${status.abortLog.path} (${status.abortLog.source})`,

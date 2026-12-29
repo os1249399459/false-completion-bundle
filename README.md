@@ -9,6 +9,83 @@ That is the whole quick start. The default profile activates the gate and the
 Filesystem verifier with no config edits; other verifiers print a SKIP line with
 a one-line fix at startup.
 
+---
+
+## Compatibility (DSH 0.2.1-rc.5 / 0.2.2-rc.5 / 0.3.0-rc.5)
+
+`false-completion-bundle` 0.3.0 ships one artifact for three host lines.
+
+| Host line | Node | Events | Tool registry | Session access | Cordis |
+|---|---|---|---|---|---|
+| `0.2.1-rc.5` | `>=24.22.3` | `agent/request-error` | flat `ToolRegistry.register()` | `snapshotEvents()` (legacy `events`/`getEvents()` fallback) | `4.0.5` compatible |
+| `0.2.2-rc.5` | `>=24.22.3` | `agent/request-error` | flat `ToolRegistry.register()` | same fallback chain | `4.1.0` compatible |
+| `0.3.0-rc.5` | `^24.22.3` or `>=26.13.1` (DSH 0.3 host requirement) | declaration-probed; current `0.3.0-rc.5` declares `agent/request-error`, hosts declaring `agent/request-finish` are followed | Native/PTC `ToolsService.register()` | `snapshotEvents()` | `~4.2.1` |
+
+Runtime behavior that differs between lines is detected, never configured:
+
+- **Events** — `src/compat/dshCompat.ts` reads the installed
+  `@deepseek-ai/dsh-agent` declaration and subscribes to
+  `agent/request-finish` when present, otherwise `agent/request-error`. If the
+  declaration cannot be read, both names are probed safely. The observer always
+  calls `next()` so it cannot veto a host retry policy. `agent/created` and
+  `agent/turn-stopping` are unchanged across the three lines.
+- **Tool registration** — `get_gate_status` registers through
+  `ctx.tools.register()` (0.2 flat registry, 0.3 `ToolsService` routing to the
+  selected Native/PTC root), with `add()` / `define()` fallbacks for stripped
+  hosts. The tool stays strictly read-only and never evaluates claims.
+- **Session access** — `snapshotEvents()` is primary; legacy `events` /
+  `getEvents()` are used when a host exposes them.
+- **`ctx.emit()` AggregateError (Cordis ~4.2.1)** — handler bodies and teardown
+  are wrapped so one listener error cannot hide the gate decision or block
+  other listeners. Thrown aggregates are flattened into every child message in
+  abort details and logs, not collapsed to `[object Object]`.
+- **`MessageId` import** — imported from the package root
+  `@deepseek-ai/dsh-llm`; the `/brand` subpath used before 0.3.0 is gone there
+  and the root export exists in all three lines.
+- **0.3-only peers** — `dsh-scope`, `dsh-error`, `dsh-session`,
+  `dsh-system-prompt` and `dsh-user-approval` stay in `devDependencies` for the
+  0.3 test matrix and are provided by the host at runtime; they are never
+  runtime `dependencies`, so 0.2 installs do not pull them.
+
+**Migrating from 0.2.x:** install the 0.3.0 tarball (`dsh plugin --profile
+<name> add ./false-completion-bundle-0.3.0.tgz`). Gate semantics, the abort-log
+format and `get_gate_status` are unchanged. Do not pin the bundle's
+`@deepseek-ai/*` peers yourself; let the host profile supply them. `pnpm peers
+check` may still report the two unrelated indirect peers from the dev-only
+`promptfoo` tree (`chokidar` via `nunjucks`, `gcp-metadata` via `mongodb`);
+neither is part of the published runtime dependency graph.
+
+**Runtime smoke on 0.3.0-rc.5:** a real headless session (`dsh --profile smoke3
+--json`, bundle loaded from source) logged `host compat dsh=0.3.0-rc.5 major=3
+requestEvent=agent/request-error tools=native-ptc emitAggregates=true
+session=snapshotEvents`, steered feedback on the first no-evidence `done` claim,
+aborted the second (`turn_end` `kind:'aborted'`, `reason.kind:'hook'`), and wrote
+`[false-completion-gate] abort category=claim_invalid ... counts=2/1` to
+`DSH_ABORT_LOG`.
+
+### DSH 0.4 migration preview (not yet claimed)
+
+0.3.0 supports the three host lines above; it does not claim 0.4 support. Two
+known host shifts are tracked here so the next migration is explicit:
+
+- **`agent-tool-presentation` removal.** `@deepseek-ai/dsh-agent-tool-presentation`
+  is already marked deprecated in the 0.3.0-rc.5 host docs/catalog (select
+  `dsh-tool-registry-native` or `dsh-tool-registry-ptc` directly). The bundle
+  never depends on that plugin: it registers `get_gate_status` through
+  `ctx.tools.register()` and only inspects the registry shape (`include` /
+  `setRoot`) to report `native-ptc` vs `legacy`. Profiles that still declare an
+  `agent-tool-presentation` patch row should migrate those rows to the root
+  registry plugins; no bundle-side config change is required.
+- **`agent/request-finish` may become the request lifecycle event.** 0.2.1-rc.5,
+  0.2.2-rc.5 and 0.3.0-rc.5 declare `agent/request-error`. `resolveRequestEvents()`
+  follows the installed `@deepseek-ai/dsh-agent` declaration; when neither name
+  is declared (or the declaration cannot be read) it subscribes to **both**
+  `agent/request-error` and `agent/request-finish`, so a host switching between
+  the two does not silently drop request observation. A genuinely new event name
+  in 0.4 will need an update to `RequestEventName` and the declaration probe;
+  until then observation stays fail-soft because every observer calls `next()`
+  and never vetoes the host retry policy.
+
 **Network requirement:** the MCP verifier servers are fetched with `npx -p`,
 so the **first run requires network access** unless the packages are already
 installed. Every `npx` spec in every profile is pinned to an exact version
@@ -295,7 +372,7 @@ four-quadrant matrix (normal/abort × debug off/on) to confirm this locally.
 per aborted turn**, in addition to the unchanged stderr line:
 
 ```bash
-export DSH_ABORT_LOG=/home/hex636869/.dsh/abort.log
+export DSH_ABORT_LOG=~/.dsh/abort.log
 ```
 
 When unset, behavior is exactly as before (stderr only; no file is created).

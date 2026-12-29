@@ -1,7 +1,7 @@
 {
   "name": "false-completion-bundle",
   "description": "Completion gate bundle: blocks done claims without verifiable evidence, records abort reasons, and exposes a read-only get_gate_status tool.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
   "type": "module",
   "main": "./dist/entry/index.js",
@@ -11,8 +11,8 @@
     "./*": "./*"
   },
   "engines": {
-    "node": ">=20.6.0",
-    "dsh": "^0.2.1-rc.5 || ^0.2.2-rc.5"
+    "node": ">=24.22.3",
+    "dsh": "^0.2.1-rc.5 || ^0.2.2-rc.5 || ^0.3.0-rc.5"
   },
   "packageManager": "pnpm@12.16.1",
   "dsh": {
@@ -40,10 +40,10 @@
     "test:regression": "tsc -p tsconfig.promptfoo.json && PROMPTFOO_CONFIG_DIR=./.promptfoo PROMPTFOO_TELEMETRY_DISABLED=1 promptfoo eval -c promptfooconfig.yaml --no-cache",
     "metrics": "node scripts/metrics.mjs",
     "build:bundle": "tsc -p tsconfig.bundle.json",
-    "prepack": "pnpm run typecheck && pnpm test"
+    "prepack": "pnpm run build:bundle && pnpm run typecheck && pnpm test"
   },
   "dependencies": {
-    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/api": "1.9.0",
     "@opentelemetry/core": "2.2.0",
     "@opentelemetry/exporter-trace-otlp-http": "0.208.0",
     "@opentelemetry/resources": "2.2.0",
@@ -52,17 +52,24 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.5",
+    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-error": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-user-approval": "0.3.0-rc.5",
     "@modelcontextprotocol/server-filesystem": "2.4.0",
-    "@types/node": "^20.19.0",
+    "@types/node": "^24.19.5",
     "promptfoo": "^0.126.0",
     "typescript": "^5.6.3",
     "vitest": "^2.1.9"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-agent": "^0.2.1-rc.5 || ^0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "^0.2.1-rc.5 || ^0.2.2-rc.5"
+    "@deepseek-ai/dsh-agent": "^0.2.1-rc.5 || ^0.2.2-rc.5 || ^0.3.0-rc.5",
+    "@deepseek-ai/dsh-llm": "^0.2.1-rc.5 || ^0.2.2-rc.5 || ^0.3.0-rc.5"
   },
   "license": "MIT",
   "repository": {

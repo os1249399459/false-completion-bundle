@@ -38,8 +38,44 @@ describe('packaging: minimal.yml portability', () => {
     expect(pkg.dsh.bundle.patch).toBe('./profiles/minimal.yml')
     expect(pkg.files).toContain('profiles/*.yml')
     expect(pkg.files.join(' ')).not.toContain('.venv')
+    expect(pkg.scripts.prepack).toContain('build:bundle')
     expect(pkg.scripts.prepack).toContain('typecheck')
     expect(pkg.scripts.prepack).toContain('test')
+  })
+
+  it('declares the 0.3.0 matrix without narrowing DSH support', () => {
+    const pkg = JSON.parse(read('package.json')) as {
+      version: string
+      engines: Record<string, string>
+      dependencies: Record<string, string>
+      devDependencies: Record<string, string>
+      peerDependencies: Record<string, string>
+    }
+    expect(pkg.version).toBe('0.3.0')
+    for (const version of ['^0.2.1-rc.5', '^0.2.2-rc.5', '^0.3.0-rc.5']) {
+      expect(pkg.engines['dsh']).toContain(version)
+      expect(pkg.peerDependencies['@deepseek-ai/dsh-agent']).toContain(version)
+      expect(pkg.peerDependencies['@deepseek-ai/dsh-llm']).toContain(version)
+    }
+    expect(pkg.engines['node']).toBe('>=24.22.3')
+    expect(pkg.dependencies['@opentelemetry/api']).toBe('1.9.0')
+    const is03Host = pkg.devDependencies['@deepseek-ai/dsh-agent'] === '0.3.0-rc.5'
+    if (is03Host) {
+      expect(pkg.devDependencies['@deepseek-ai/cordis']).toBe('~4.2.1')
+    }
+    // 0.3-only peers must never leak into dependencies.
+    for (const peer of [
+      '@deepseek-ai/dsh-scope',
+      '@deepseek-ai/dsh-error',
+      '@deepseek-ai/dsh-session',
+      '@deepseek-ai/dsh-system-prompt',
+      '@deepseek-ai/dsh-user-approval',
+    ]) {
+      expect(pkg.dependencies[peer], `${peer} must not be a runtime dependency`).toBeUndefined()
+      if (is03Host) {
+        expect(pkg.devDependencies[peer], `${peer} must be present for 0.3 tests`).toMatch(/^0\.3\.\d+-rc\.\d+$/)
+      }
+    }
   })
 })
 

@@ -15,7 +15,8 @@ import { emitAbortLine } from '../src/gate/abortLog.js';
 import { logDebug } from '../src/log.js';
 import { buildGateStatus, formatGateStatus } from '../src/gate/gateStatus.js';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import { MessageId } from '@deepseek-ai/dsh-llm';
+import { detectDshCompat, formatCompatError, observeWaterfallEvent, registerToolCompat, sessionEventsOf, } from '../src/compat/dshCompat.js';
 export const name = 'false-completion-gate';
 // `tools` is required to register the read-only status tool. Declaring it is
 // what lets `ctx.tools` resolve; omitting it throws "cannot get property".
@@ -65,7 +66,7 @@ export function apply(ctx) {
     // Read-only status tool: exposes effective config + today's abort log tail.
     // It never evaluates claims or triggers retries.
     ctx.effect(() => {
-        const dispose = ctx.tools.register(defineTool({
+        const registered = registerToolCompat(ctx.tools, defineTool({
             name: 'get_gate_status',
             description: 'Read-only: report the completion gate effective config (retry budget, divergence limits, active verifiers, OTel endpoint, profile) and the path plus last 5 entries of the abort log. Use this first when a turn aborts or a span is missing. It never evaluates claims or changes state.',
             parameters: {},
@@ -85,7 +86,12 @@ export function apply(ctx) {
                 return { markdown: formatGateStatus(buildGateStatus()) };
             },
         }));
-        return () => dispose();
+        if (!registered) {
+            console.error('[false-completion-gate] get_gate_status not registered: host tool registry has no register/add/define method');
+            return () => { };
+        }
+        logDebug(`[false-completion-gate] get_gate_status registered via tool registry path=${registered.path}`);
+        return () => registered.dispose();
     }, 'false-completion status tool');
     // Gate config from the environment with zero-edit defaults:
     // Smoke-run options come from the environment (no inject: keeps the plugin
@@ -131,89 +137,140 @@ export function apply(ctx) {
         };
     }, 'false-completion-gate lifecycle');
     ctx.on('agent/created', (payload) => {
-        logDebug('[false-completion-gate] agent/created received; binding turn-stopping');
-        const { agent } = payload;
-        agent.ctx.effect(() => {
-            const dispose = agent.ctx.on('agent/turn-stopping', async ({ turn }) => {
-                logDebug(`[false-completion-gate] turn-stopping fired turn=${turn}`);
-                const gate = bound;
-                if (!gate)
-                    return;
-                // Real gates read the model's final message; the smoke profile binds a
-                // fixture claim through the gate's one-shot output.
-                const output = readPendingOutput(agent);
-                logDebug(`[false-completion-gate] parsed claim output status=${output ? (claimsOf(output)[0]?.status ?? 'none') : 'undefined'}`);
-                if (output === undefined)
-                    return;
-                // Real session id for every record in this turn (may be undefined if the
-                // host exposes none — never substituted with a static placeholder).
-                const sessionId = sessionIdOf(agent);
-                // Emit real evidence spans for each claim through the OTel ledger.
-                if (ledgerAdapter) {
-                    for (const claim of claimsOf(output)) {
+        try {
+            logDebug('[false-completion-gate] agent/created received; binding turn-stopping');
+            const { agent } = payload;
+            const tools = ctx.tools;
+            const compat = detectDshCompat(tools, agent.session);
+            logDebug(`[false-completion-gate] host compat dsh=${compat.version ?? 'unknown'} major=${compat.major} requestEvent=${compat.requestEvent} tools=${compat.toolRegistry} emitAggregates=${compat.emitAggregates} session=${compat.sessionAccess}`);
+            agent.ctx.effect(() => {
+                const eventBus = agent.ctx;
+                const disposers = [];
+                // Request lifecycle observation: 0.3 prefers agent/request-finish, 0.2
+                // (and 0.3.0-rc.5) declares agent/request-error. The observer always
+                // delegates to next() so it never vetoes the host retry policy.
+                for (const eventName of compat.requestEvents) {
+                    const observer = observeWaterfallEvent((payload) => {
+                        const record = (payload ?? {});
+                        logDebug(`[false-completion-gate] request event ${eventName} turn=${String(record.turn ?? '-')} step=${String(record.step ?? '-')} failure=${record.failure ? 'yes' : 'no'}`);
+                    });
+                    disposers.push(eventBus.on(eventName, observer));
+                }
+                const turnListener = async (...args) => {
+                    const { turn } = (args[0] ?? {});
+                    if (typeof turn !== 'number')
+                        return;
+                    try {
+                        await handleTurnStopping(agent, turn, bound, ledgerAdapter);
+                    }
+                    catch (error) {
+                        // Cordis 0.3 aggregates synchronous listener errors into
+                        // AggregateError and keeps going; catching here ensures one
+                        // failing branch cannot hide the gate decision or reject silently.
+                        const message = formatCompatError(error);
+                        console.error(`[false-completion-gate] turn-stopping handler error: ${message}`);
                         try {
-                            await ledgerAdapter.emitEvidence({
-                                toolName: 'assistant.claim',
-                                ...(sessionId ? { sessionId } : {}),
-                                redactedArgs: { toolName: 'assistant.claim', args: claim, redactedFields: [] },
-                                outcome: {
-                                    isError: claim.status === 'done' && (claim.evidence_ids?.length ?? 0) === 0,
-                                    exitCode: claim.status === 'done' && (claim.evidence_ids?.length ?? 0) === 0 ? 'NO_EVIDENCE' : 'OK',
-                                    content: [],
-                                },
-                                snapshot: { source: 'unknown', diffs: [] },
-                            });
+                            agent.cancel({ kind: 'hook', reason: `completion gate error: ${message}` });
                         }
-                        catch (error) {
-                            abortWith({
-                                kind: 'hook',
-                                category: 'exporter_failed',
-                                detail: `Evidence export failed: ${String(error)}`,
-                            }, (cause) => agent.cancel(cause));
-                            return;
+                        catch {
+                            // cancellation is best-effort; never rethrow into host dispatch
                         }
                     }
-                }
-                const decision = await gate.evaluate(output, { ...(sessionId ? { sessionId } : {}), turn, concludesTurn: false, signal: new AbortController().signal });
-                // Verifier-driven override: if the model emitted a "done" claim but a
-                // deterministic MCP verifier tool failed in this turn (e.g. Filesystem
-                // MCP ENOENT for a fabricated path), the gate must abort even if the
-                // static claim guard found ledger evidence. Adapter wiring only — the
-                // gate/claimGuard logic is untouched.
-                const failedVerifier = lastFailedVerifierResult(agent, turn);
-                const hasDone = claimsOf(output).some((claim) => claim.status === 'done');
-                if (failedVerifier && hasDone) {
-                    abortWith({
-                        kind: 'hook',
-                        category: 'verifier_failed',
-                        verifier: { type: 'filesystem-mcp', detail: failedVerifier },
-                        claim_text: claimsOf(output)[0]?.text,
-                        detail: `Verifier failure overrides done claim: ${failedVerifier}`,
-                    }, (cause) => agent.cancel(cause));
-                    return;
-                }
-                if (decision.kind === 'feedback') {
-                    agent.steer(feedbackMessage(decision.feedback, turn));
-                }
-                else if (decision.kind === 'abort') {
-                    if (decision.abortDetail) {
-                        emitAbortLine(decision.abortDetail);
+                };
+                disposers.push(eventBus.on('agent/turn-stopping', turnListener));
+                return () => {
+                    for (const dispose of disposers.splice(0)) {
+                        try {
+                            dispose();
+                        }
+                        catch {
+                            // Teardown errors (possibly AggregateError) must not block other disposers.
+                        }
                     }
-                    agent.cancel({ kind: 'hook', reason: decision.reason });
-                }
-            });
-            return () => dispose();
-        }, 'false-completion-gate per-agent');
+                };
+            }, 'false-completion-gate per-agent');
+        }
+        catch (error) {
+            console.error(`[false-completion-gate] agent/created handler error: ${formatCompatError(error)}`);
+        }
         // The event contract is `undefined | Promise<undefined>`: an implicit `void`
         // return is not assignable, so state it explicitly. Registration itself is
         // synchronous and has no deferred work to await.
         return undefined;
     });
 }
+/** One turn-stopping decision for one agent; never throws out to the host. */
+async function handleTurnStopping(agent, turn, gate, ledgerAdapter) {
+    logDebug(`[false-completion-gate] turn-stopping fired turn=${turn}`);
+    if (!gate)
+        return;
+    // Real gates read the model's final message; the smoke profile binds a
+    // fixture claim through the gate's one-shot output.
+    const output = readPendingOutput(agent);
+    logDebug(`[false-completion-gate] parsed claim output status=${output ? (claimsOf(output)[0]?.status ?? 'none') : 'undefined'}`);
+    if (output === undefined)
+        return;
+    // Real session id for every record in this turn (may be undefined if the
+    // host exposes none — never substituted with a static placeholder).
+    const sessionId = sessionIdOf(agent);
+    // Emit real evidence spans for each claim through the OTel ledger.
+    if (ledgerAdapter) {
+        for (const claim of claimsOf(output)) {
+            try {
+                await ledgerAdapter.emitEvidence({
+                    toolName: 'assistant.claim',
+                    ...(sessionId ? { sessionId } : {}),
+                    redactedArgs: { toolName: 'assistant.claim', args: claim, redactedFields: [] },
+                    outcome: {
+                        isError: claim.status === 'done' && (claim.evidence_ids?.length ?? 0) === 0,
+                        exitCode: claim.status === 'done' && (claim.evidence_ids?.length ?? 0) === 0 ? 'NO_EVIDENCE' : 'OK',
+                        content: [],
+                    },
+                    snapshot: { source: 'unknown', diffs: [] },
+                });
+            }
+            catch (error) {
+                abortWith({
+                    kind: 'hook',
+                    category: 'exporter_failed',
+                    detail: `Evidence export failed: ${formatCompatError(error)}`,
+                }, (cause) => agent.cancel(cause));
+                return;
+            }
+        }
+    }
+    const decision = await gate.evaluate(output, { ...(sessionId ? { sessionId } : {}), turn, concludesTurn: false, signal: new AbortController().signal });
+    // Verifier-driven override: if the model emitted a "done" claim but a
+    // deterministic MCP verifier tool failed in this turn (e.g. Filesystem
+    // MCP ENOENT for a fabricated path), the gate must abort even if the
+    // static claim guard found ledger evidence. Adapter wiring only — the
+    // gate/claimGuard logic is untouched.
+    const failedVerifier = lastFailedVerifierResult(agent, turn);
+    const hasDone = claimsOf(output).some((claim) => claim.status === 'done');
+    if (failedVerifier && hasDone) {
+        abortWith({
+            kind: 'hook',
+            category: 'verifier_failed',
+            verifier: { type: 'filesystem-mcp', detail: failedVerifier },
+            claim_text: claimsOf(output)[0]?.text,
+            detail: `Verifier failure overrides done claim: ${failedVerifier}`,
+        }, (cause) => agent.cancel(cause));
+        return;
+    }
+    if (decision.kind === 'feedback') {
+        agent.steer(feedbackMessage(decision.feedback, turn));
+    }
+    else if (decision.kind === 'abort') {
+        if (decision.abortDetail) {
+            emitAbortLine(decision.abortDetail);
+        }
+        agent.cancel({ kind: 'hook', reason: decision.reason });
+    }
+}
 /** Find a deterministic verifier failure in the current turn's session events or assistant text. */
 function lastFailedVerifierResult(agent, _turn) {
     try {
-        const events = agent.session.snapshotEvents();
+        const events = sessionEventsOf(agent.session);
         let reason;
         const failurePattern = /ENOENT|no such file|not found|access denied|fabricated|does not exist/i;
         // 1. Structured tool/result events (when visible at turn-stopping).
@@ -263,7 +320,7 @@ function claimsOf(output) {
 /** Extract the last assistant message's JSON claim document, if any. */
 function readPendingOutput(agent) {
     try {
-        const events = agent.session.snapshotEvents();
+        const events = sessionEventsOf(agent.session);
         let lastText;
         for (const event of events) {
             if (event.type !== 'assistant/message')

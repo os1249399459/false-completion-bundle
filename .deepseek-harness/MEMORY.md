@@ -1,0 +1,3 @@
+## 环境必知
+- Session deletion requires a verified backup (session dirs + workspace.json/schedule.json + SHA-256 manifest) before any delete, and only truly unused sessions may be removed — archived + in no workspace + not the current session + not a scheduled-task target.
+- Broken Windows Volta toolchain (/mnt/c/.../Volta/bin, "Program Files/Volta") is stripped from PATH in ~/.bashrc via _dsh_strip_volta filter placed after __MISE_ORIG_PATH capture; mise owns node/pnpm. Keep this filter when editing the mise activation block.
